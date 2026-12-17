@@ -37,7 +37,7 @@ except Exception:
 # ============================== CONFIG ===============================
 INDICES = {
     "NIFTY": dict(label="Nifty 50", venue="NSE · NFO", opt_exch="NFO", step=50,
-                  hours=("09:15", "15:30"), session_open=(9, 15), default_strike=25500,
+                  hours=("09:15", "15:30"), session_open=(9, 15), default_strike=25000,
                   spot_exch="NSE", spot_token="99926000", spot_symbol="NIFTY"),
     "SENSEX": dict(label="Sensex", venue="BSE · BFO", opt_exch="BFO", step=100,
                    hours=("09:15", "15:30"), session_open=(9, 15), default_strike=82000,
@@ -287,9 +287,11 @@ def range_chart(df):
 # Everything above this line is the original app, unchanged. The original strategy keeps
 # running exactly as before when it is selected; the two strategies below reuse its
 # credentials, login(), load_master(), fetch_candle(), kpi() and styling.
-STRAT_ORIGINAL = "Common Mathching Pair Analyzer"
-STRAT_PIVOT = "195-min Option Pivot(9:15 & 12:30)"
-STRAT_PREMIUM = "Signature Momentum Strategy"
+import math                                  # used by the Realtime Ideal Premium strategy
+STRAT_ORIGINAL = "Common Pair Analyzer"
+STRAT_PIVOT = "195-min Pivot (9:15 & 12:30)"
+STRAT_PREMIUM = "Momentum Signature Premium"
+STRAT_IDEAL = "Realtime Fair Premium"
 TWO_INDICES = ["NIFTY", "SENSEX"]          # 9:15 / 12:30 logic applies to NSE/BSE index options
 
 
@@ -585,14 +587,109 @@ def run_premium_strategy():
                 render(it)
 
 
+# ------------------------------ Strategy: realtime ideal premium ------------------------------
+IP_RATE, IP_DIV = 0.10, 0.01            # same constants as the Option Fair Premium page (r = 10%, q = 1%)
+
+
+def ip_erf(x):                          # same erf approximation as the HTML page
+    sign = 1 if x >= 0 else -1
+    x = abs(x)
+    a1, a2, a3, a4, a5, p = 0.254829592, -0.284496736, 1.421413741, -1.453152027, 1.061405429, 0.3275911
+    t = 1 / (1 + p * x)
+    y = 1 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * math.exp(-x * x)
+    return sign * y
+
+
+def ip_norm_cdf(x):
+    return (1 + ip_erf(x / math.sqrt(2))) / 2
+
+
+def ip_black_scholes(S, K, vol, days, r=IP_RATE, q=IP_DIV):
+    """Fair CE / PE premium. vol is a fraction (VIX / 100); T = days / 365."""
+    T = days / 365
+    d1 = (math.log(S / K) + (r - q + 0.5 * vol * vol) * T) / (vol * math.sqrt(T))
+    d2 = d1 - vol * math.sqrt(T)
+    call = S * math.exp(-q * T) * ip_norm_cdf(d1) - K * math.exp(-r * T) * ip_norm_cdf(d2)
+    put = K * math.exp(-r * T) * ip_norm_cdf(-d2) - S * math.exp(-q * T) * ip_norm_cdf(-d1)
+    return call, put, d1, d2
+
+
+def ip_ltp(smart, cfg):
+    res = smart.ltpData(cfg["spot_exch"], cfg["spot_symbol"], cfg["spot_token"])
+    if not res or not res.get("data") or "ltp" not in res["data"]:
+        raise RuntimeError(f"No live price for {cfg['label']}: {(res or {}).get('message', 'no response')}")
+    return float(res["data"]["ltp"])
+
+
+def run_ideal_premium_strategy():
+    _hero("Realtime Ideal Premium", "Black-Scholes fair CE / PE premium from live spot and India VIX",
+          "LIVE · SPOT + VIX")
+    sb = st.sidebar
+    sb.markdown("### ⚙️ Parameters")
+    index_name = sb.selectbox("Index", TWO_INDICES, key="ip_index",
+                              format_func=lambda k: f"{INDICES[k]['label']} · {INDICES[k]['venue']}")
+    try:                                           # default to the nearest live expiry
+        default_exp = min(_opt_chain(index_name, today_ist())["expiry_d"])
+    except Exception:
+        default_exp = today_ist() + timedelta(days=7)
+    strike = sb.number_input("Strike price", min_value=1.0, value=float(INDICES[index_name]["default_strike"]),
+                             step=float(INDICES[index_name]["step"]), format="%.2f", key=f"ip_strike_{index_name}")
+    expiry = sb.date_input("Expiry date", value=default_exp, key=f"ip_exp_{index_name}")
+    run = sb.button("▶ Get live price & calculate", type="primary", key="ip_run")
+    sb.markdown(f'<div class="small-note">Spot and India VIX are fetched live from Angel One each time you click. '
+                f'VIX is used as the volatility, r = {IP_RATE:.0%}, q = {IP_DIV:.0%}, T = days to expiry ÷ 365.</div>',
+                unsafe_allow_html=True)
+    sel = (index_name, strike, expiry)
+
+    if run:
+        st.session_state.pop("ip_result", None)
+        try:
+            days = (expiry - today_ist()).days
+            if days <= 0:
+                st.error("Invalid expiry: choose a date after today.")
+            else:
+                with st.spinner("Fetching live spot and India VIX…"):
+                    smart = login()
+                    spot = ip_ltp(smart, INDICES[index_name])
+                    time.sleep(CALL_DELAY)
+                    vix = ip_ltp(smart, VIX_CFG)
+                if vix <= 0:
+                    raise RuntimeError("India VIX returned 0, so the fair premium can't be calculated.")
+                call, put, d1, d2 = ip_black_scholes(spot, strike, vix / 100, days)
+                st.session_state["ip_result"] = dict(
+                    sel=sel, spot=spot, vix=vix, days=days, call=call, put=put,
+                    at=datetime.now(IST).strftime("%d %b %Y %H:%M:%S"))
+        except Exception as e:
+            st.error(f"An error occurred: {e}")
+
+    R = st.session_state.get("ip_result")
+    if not R or R["sel"] != sel:
+        st.markdown('<div class="welcome"><h3>Ready when you are</h3><p>Enter the strike and expiry in the sidebar, '
+                    'then click <b>Get live price &amp; calculate</b>.</p></div>', unsafe_allow_html=True)
+        return
+    st.markdown(f'<div class="section-title">{INDICES[index_name]["label"]} {strike:g} · expiry '
+                f'{expiry:%d %b %Y} · fetched {R["at"]}</div>', unsafe_allow_html=True)
+    c1, c2, c3 = st.columns(3)
+    c1.markdown(kpi("Spot", _num(R["spot"]), INDICES[index_name]["label"]), unsafe_allow_html=True)
+    c2.markdown(kpi("India VIX", _num(R["vix"]), "used as volatility"), unsafe_allow_html=True)
+    c3.markdown(kpi("Days to expiry", f"{R['days']}", f"T = {R['days']}/365"), unsafe_allow_html=True)
+    st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
+    d1_, d2_ = st.columns(2)
+    d1_.markdown(kpi(f"CE ideal premium · {strike:g}", _num(R["call"]), "Black-Scholes", "good"), unsafe_allow_html=True)
+    d2_.markdown(kpi(f"PE ideal premium · {strike:g}", _num(R["put"]), "Black-Scholes", "good"), unsafe_allow_html=True)
+
+
 # ------------------------------ Strategy switch ------------------------------
-STRATEGY = st.sidebar.radio("📌 Strategy", [STRAT_ORIGINAL, STRAT_PIVOT, STRAT_PREMIUM], key="strategy_choice")
+STRATEGY = st.sidebar.radio("📌 Strategy", [STRAT_ORIGINAL, STRAT_PIVOT, STRAT_PREMIUM, STRAT_IDEAL], key="strategy_choice")
 st.sidebar.markdown("---")
 if STRATEGY == STRAT_PIVOT:
     run_pivot_strategy()
     st.stop()
 elif STRATEGY == STRAT_PREMIUM:
     run_premium_strategy()
+    st.stop()
+elif STRATEGY == STRAT_IDEAL:
+    run_ideal_premium_strategy()
     st.stop()
 # STRAT_ORIGINAL falls through to the original app below, untouched.
 
